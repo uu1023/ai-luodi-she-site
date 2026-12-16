@@ -75,9 +75,6 @@ export default function LoginPage() {
           </>
         )}
       </p>
-      <p className="mt-6 text-center text-xs text-stone-400">
-        管理员可用 admin@site.local / admin123 登录后台
-      </p>
     </div>
   );
 }
