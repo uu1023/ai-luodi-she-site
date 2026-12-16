@@ -62,14 +62,30 @@ npm run build
 npm start
 ```
 
-### 默认管理员账号
+### 初始化管理员账号（安全引导）
 
-```
-邮箱：admin@site.local
-密码：admin123
+系统默认采用 **fail-closed** 策略：**不再内置任何默认管理员账号或硬编码弱密码**。
+
+首次启动（数据库中尚无 `admin` 角色账号）时，请在 `.env` 或运行环境中显式设置：
+
+```bash
+ADMIN_BOOTSTRAP_EMAIL=owner@example.com
+ADMIN_BOOTSTRAP_PASSWORD=<至少12位强密码，含多种字符且非弱口令>
 ```
 
-> 首次启动若 `users` 表为空，`src/lib/db.ts` 的 `seed()` 会自动创建该账号并生成 20 个演示兑换码。**上线前请务必修改密码。**
+（参考 [`.env.example`](.env.example)）。若未配置这两个环境变量，或密码不符合强口令要求（长度 < 12 位、常见弱口令、单一字符类别等），启动时将打印警告并跳过创建管理员。
+
+#### 在已有数据库上创建或轮换管理员密码
+
+对于已经存在数据的 `data/app.db`，可使用内置脚本安全创建或轮换管理员密码（同时会自动吊销该账号的旧会话）：
+
+```bash
+ADMIN_BOOTSTRAP_EMAIL=owner@example.com \
+ADMIN_BOOTSTRAP_PASSWORD='<新的12位以上强密码>' \
+npm run admin:set
+```
+
+> 建议在生产环境中完成初始化或轮换后，从环境变量或 shell 历史中移除明文密码；线上登录和卡密兑换接口均已内置基于 SQLite 的滑动窗口限流（15 分钟内每 IP / 账号最多 10 次）。
 
 ## 数据库说明
 

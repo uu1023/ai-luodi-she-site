@@ -39,7 +39,7 @@ export function RedeemForm() {
         <input
           value={code}
           onChange={(e) => setCode(e.target.value)}
-          placeholder="LEARN68-XXXXXX"
+          placeholder="LEARN68-XXXXXXXXXXXX"
           className="flex-1 rounded-lg border border-stone-300 px-3 py-2 text-sm outline-none focus:border-brand"
         />
         <button className="btn-brand" disabled={loading}>

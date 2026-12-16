@@ -1,14 +1,22 @@
 import fs from "fs";
 import path from "path";
 import { createRequire } from "module";
-import { hashPassword } from "./auth";
+import { bootstrapAdminFromEnv } from "./admin-bootstrap";
+import { ensureRateLimitTable } from "./rate-limit";
+import { generateRedeemCode } from "./redeem-codes";
 
-const DATA_DIR = path.join(process.cwd(), "data");
-const DB_PATH = path.join(DATA_DIR, "app.db");
-const FILES_DIR = path.join(DATA_DIR, "files");
+function getDbPath(): string {
+  return process.env.DATABASE_PATH || path.join(process.cwd(), "data", "app.db");
+}
 
-fs.mkdirSync(DATA_DIR, { recursive: true });
-fs.mkdirSync(FILES_DIR, { recursive: true });
+function getFilesDir(): string {
+  return path.join(path.dirname(getDbPath()), "files");
+}
+
+function ensureDataDirs(): void {
+  fs.mkdirSync(path.dirname(getDbPath()), { recursive: true });
+  fs.mkdirSync(getFilesDir(), { recursive: true });
+}
 
 // 优先用原生 better-sqlite3（本地开发，实时读写）；线上部署用 Node 22 内置的 node:sqlite（同步、零编译、无需原生模块）。
 // 两者 API 基本一致（exec / prepare / run / get / all / 命名参数），仅 pragma 调用方式略有不同，已分别适配。
@@ -97,6 +105,7 @@ function wrapSqlJs(db: any) {
 
 let _db: any = null;
 let _mtime = 0;
+let _dbPath = "";
 
 // node:sqlite 会把某些 TEXT 列（实际以 BLOB 存储 / 含非 UTF-8 字节）返回为 Buffer，
 // 而 RSC 无法序列化 Buffer，会导致页面 SSR 500；另外 node:sqlite 用 Object.create(null)
@@ -143,16 +152,16 @@ function wrapNodeSqlite(db: any): any {
   return db;
 }
 
-function openRaw() {
+function openRaw(dbPath: string) {
   if (BETTER_SQLITE3) {
-    const db = new BETTER_SQLITE3(DB_PATH);
+    const db = new BETTER_SQLITE3(dbPath);
     db.pragma("journal_mode = WAL");
     db.pragma("foreign_keys = ON");
     return db;
   }
   if (NODE_SQLITE) {
     // 线上：Node 22 内置 node:sqlite（同步、零编译）。部署前需先 checkpoint WAL，确保数据完整写入主库。
-    const db = new NODE_SQLITE.DatabaseSync(DB_PATH);
+    const db = new NODE_SQLITE.DatabaseSync(dbPath);
     db.exec("PRAGMA journal_mode = WAL");
     db.exec("PRAGMA foreign_keys = ON");
     return wrapNodeSqlite(db);
@@ -162,19 +171,38 @@ function openRaw() {
   );
 }
 
+export function resetDB(): void {
+  if (_db && typeof _db.close === "function") {
+    try {
+      _db.close();
+    } catch {}
+  }
+  _db = null;
+  _mtime = 0;
+  _dbPath = "";
+}
+
 export function getDB(): any {
-  const mtime = fs.existsSync(DB_PATH) ? fs.statSync(DB_PATH).mtimeMs : 0;
-  if (!_db || _mtime !== mtime) {
-    const raw = openRaw();
+  ensureDataDirs();
+  const dbPath = getDbPath();
+  const mtime = fs.existsSync(dbPath) ? fs.statSync(dbPath).mtimeMs : 0;
+  if (!_db || _mtime !== mtime || _dbPath !== dbPath) {
+    if (_db && typeof _db.close === "function") {
+      try {
+        _db.close();
+      } catch {}
+    }
+    const raw = openRaw(dbPath);
     _db = raw;
-    _mtime = mtime;
+    _dbPath = dbPath;
     migrate(_db);
     seed(_db);
+    _mtime = fs.existsSync(dbPath) ? fs.statSync(dbPath).mtimeMs : 0;
   }
   return _db;
 }
 
-function migrate(db: any) {
+export function migrate(db: any) {
   db.exec(`
     CREATE TABLE IF NOT EXISTS users (
       id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -339,116 +367,126 @@ function migrate(db: any) {
       db.exec(sql);
     } catch {}
   });
+  ensureRateLimitTable(db);
 }
 
-function seed(db: any) {
-  const userCount = (db.prepare("SELECT COUNT(*) c FROM users").get() as any).c;
-  if (userCount > 0) return;
+export function seed(
+  db: any,
+  env: Record<string, string | undefined> = process.env,
+  logger: Pick<Console, "warn" | "info"> = console
+) {
+  bootstrapAdminFromEnv(db, env, logger);
 
-  // admin
-  db.prepare(
-    "INSERT INTO users (email, password, isPaid, role) VALUES (?, ?, 1, 'admin')"
-  ).run("admin@site.local", hashPassword("admin123"));
+  const skillCount = (db.prepare("SELECT COUNT(*) c FROM skills").get() as any).c;
+  const wfCount = (db.prepare("SELECT COUNT(*) c FROM workflows").get() as any).c;
+  const resCount = (db.prepare("SELECT COUNT(*) c FROM resources").get() as any).c;
+  const codeCount = (db.prepare("SELECT COUNT(*) c FROM redeem_codes").get() as any).c;
 
   // sample skills
-  const skills = [
-    {
-      slug: "photo-diorama-poster",
-      title: "微缩景观海报生成 Skill",
-      summary: "一句话生成立体微缩模型风格海报，支持图生图与多平台适配。",
-      category: "图像创作",
-      tags: JSON.stringify(["海报", "图像", "开源"]),
-      coverUrl: "",
-      installGuide:
-        "1. 下载安装包解压；\n2. 放到 WorkBuddy skills 目录；\n3. 在对话中输入 /photo-diorama-poster 调用。",
-      repoUrl: "https://github.com/szyhululu/photo-diorama-poster",
-      previewImages: JSON.stringify([]),
-      downloadFile: "skill-photo-diorama-poster.zip",
-      orderVal: 1,
-    },
-    {
-      slug: "xhs-title-scorer",
-      title: "小红书标题打分 Skill",
-      summary: "输入标题，按点击率、情绪钩子、关键词给出评分与改写建议。",
-      category: "内容运营",
-      tags: JSON.stringify(["小红书", "标题", "运营"]),
-      coverUrl: "",
-      installGuide: "下载后放入 skills 目录，调用 /xhs-title-score 使用。",
-      repoUrl: "",
-      previewImages: JSON.stringify([]),
-      downloadFile: "skill-xhs-title-scorer.zip",
-      orderVal: 2,
-    },
-    {
-      slug: "prompt-enhancer",
-      title: "提示词增强器 Skill",
-      summary: "把粗糙需求改写成结构化、可复用的高质量提示词。",
-      category: "提示词",
-      tags: JSON.stringify(["提示词", "效率"]),
-      coverUrl: "",
-      installGuide: "放入 skills 目录，调用 /prompt-enhancer。",
-      repoUrl: "",
-      previewImages: JSON.stringify([]),
-      downloadFile: "skill-prompt-enhancer.zip",
-      orderVal: 3,
-    },
-  ];
-  // 用 INSERT OR IGNORE：库里可能已经导入过全量内容（slug 冲突时跳过，而不是抛错）
-  const insSkill = db.prepare(
-    `INSERT OR IGNORE INTO skills (slug,title,summary,category,tags,coverUrl,isMemberOnly,installGuide,repoUrl,previewImages,downloadFile,orderVal)
-     VALUES (@slug,@title,@summary,@category,@tags,@coverUrl,0,@installGuide,@repoUrl,@previewImages,@downloadFile,@orderVal)`
-  );
-  skills.forEach((s) => insSkill.run(s));
+  if (skillCount === 0) {
+    const skills = [
+      {
+        slug: "photo-diorama-poster",
+        title: "微缩景观海报生成 Skill",
+        summary: "一句话生成立体微缩模型风格海报，支持图生图与多平台适配。",
+        category: "图像创作",
+        tags: JSON.stringify(["海报", "图像", "开源"]),
+        coverUrl: "",
+        installGuide:
+          "1. 下载安装包解压；\n2. 放到 WorkBuddy skills 目录；\n3. 在对话中输入 /photo-diorama-poster 调用。",
+        repoUrl: "https://github.com/szyhululu/photo-diorama-poster",
+        previewImages: JSON.stringify([]),
+        downloadFile: "skill-photo-diorama-poster.zip",
+        orderVal: 1,
+      },
+      {
+        slug: "xhs-title-scorer",
+        title: "小红书标题打分 Skill",
+        summary: "输入标题，按点击率、情绪钩子、关键词给出评分与改写建议。",
+        category: "内容运营",
+        tags: JSON.stringify(["小红书", "标题", "运营"]),
+        coverUrl: "",
+        installGuide: "下载后放入 skills 目录，调用 /xhs-title-score 使用。",
+        repoUrl: "",
+        previewImages: JSON.stringify([]),
+        downloadFile: "skill-xhs-title-scorer.zip",
+        orderVal: 2,
+      },
+      {
+        slug: "prompt-enhancer",
+        title: "提示词增强器 Skill",
+        summary: "把粗糙需求改写成结构化、可复用的高质量提示词。",
+        category: "提示词",
+        tags: JSON.stringify(["提示词", "效率"]),
+        coverUrl: "",
+        installGuide: "放入 skills 目录，调用 /prompt-enhancer。",
+        repoUrl: "",
+        previewImages: JSON.stringify([]),
+        downloadFile: "skill-prompt-enhancer.zip",
+        orderVal: 3,
+      },
+    ];
+    // 用 INSERT OR IGNORE：库里可能已经导入过全量内容（slug 冲突时跳过，而不是抛错）
+    const insSkill = db.prepare(
+      `INSERT OR IGNORE INTO skills (slug,title,summary,category,tags,coverUrl,isMemberOnly,installGuide,repoUrl,previewImages,downloadFile,orderVal)
+       VALUES (@slug,@title,@summary,@category,@tags,@coverUrl,0,@installGuide,@repoUrl,@previewImages,@downloadFile,@orderVal)`
+    );
+    skills.forEach((s) => insSkill.run(s));
+  }
 
   // sample workflows
-  const wf = [
-    {
-      slug: "ai-newsletter-3day",
-      title: "3 天上线一个 AI Newsletter",
-      scenario: "用 Codex/WorkBuddy 从 0 搭一个自动采集+生成的资讯产品。",
-      tags: JSON.stringify(["Codex", "自动化", "产品"]),
-      steps: JSON.stringify([
-        { title: "第1天：定主题与采集源", desc: "列出 3-5 个 RSS/搜索源", prompt: "帮我列出 AI 资讯的 5 个高质量采集源，并说明筛选标准。" },
-        { title: "第2天：写生成流水", desc: "用 Agent 跑二创长文", prompt: "把以下素材改写为一篇 800 字二创长文，保留来源链接。" },
-        { title: "第3天：部署与推送", desc: "定时任务 + 推送到飞书/邮件", prompt: "写一个每日 9 点执行的 cron，抓取并推送。" },
-      ]),
-      sourceFile: "wf-ai-newsletter-3day.zip",
-      orderVal: 1,
-    },
-    {
-      slug: "xhs-note-pipeline",
-      title: "小红书笔记生产流水线",
-      scenario: "选题 → 标题 → 正文 → 配图一气呵成。",
-      tags: JSON.stringify(["小红书", "内容"]),
-      steps: JSON.stringify([
-        { title: "选题", desc: "基于热点与人群选方向", prompt: "给女性 AI 创业人群列 10 个选题。" },
-        { title: "正文", desc: "实操干货风格", prompt: "写一篇 600 字小红书笔记，避免鸡汤。" },
-      ]),
-      sourceFile: "wf-xhs-note-pipeline.zip",
-      orderVal: 2,
-    },
-  ];
-  const insWf = db.prepare(
-    `INSERT OR IGNORE INTO workflows (slug,title,scenario,coverUrl,tags,steps,sourceFile,isMemberOnly,orderVal)
-     VALUES (@slug,@title,@scenario,'',@tags,@steps,@sourceFile,1,@orderVal)`
-  );
-  wf.forEach((w) => insWf.run(w));
+  if (wfCount === 0) {
+    const wf = [
+      {
+        slug: "ai-newsletter-3day",
+        title: "3 天上线一个 AI Newsletter",
+        scenario: "用 Codex/WorkBuddy 从 0 搭一个自动采集+生成的资讯产品。",
+        tags: JSON.stringify(["Codex", "自动化", "产品"]),
+        steps: JSON.stringify([
+          { title: "第1天：定主题与采集源", desc: "列出 3-5 个 RSS/搜索源", prompt: "帮我列出 AI 资讯的 5 个高质量采集源，并说明筛选标准。" },
+          { title: "第2天：写生成流水", desc: "用 Agent 跑二创长文", prompt: "把以下素材改写为一篇 800 字二创长文，保留来源链接。" },
+          { title: "第3天：部署与推送", desc: "定时任务 + 推送到飞书/邮件", prompt: "写一个每日 9 点执行的 cron，抓取并推送。" },
+        ]),
+        sourceFile: "wf-ai-newsletter-3day.zip",
+        orderVal: 1,
+      },
+      {
+        slug: "xhs-note-pipeline",
+        title: "小红书笔记生产流水线",
+        scenario: "选题 → 标题 → 正文 → 配图一气呵成。",
+        tags: JSON.stringify(["小红书", "内容"]),
+        steps: JSON.stringify([
+          { title: "选题", desc: "基于热点与人群选方向", prompt: "给女性 AI 创业人群列 10 个选题。" },
+          { title: "正文", desc: "实操干货风格", prompt: "写一篇 600 字小红书笔记，避免鸡汤。" },
+        ]),
+        sourceFile: "wf-xhs-note-pipeline.zip",
+        orderVal: 2,
+      },
+    ];
+    const insWf = db.prepare(
+      `INSERT OR IGNORE INTO workflows (slug,title,scenario,coverUrl,tags,steps,sourceFile,isMemberOnly,orderVal)
+       VALUES (@slug,@title,@scenario,'',@tags,@steps,@sourceFile,1,@orderVal)`
+    );
+    wf.forEach((w) => insWf.run(w));
+  }
 
   // sample resources
-  const res = [
-    { filename: "AI基础提示词包.md", sizeKB: 42, category: "提示词", url: "AI基础提示词包.md" },
-    { filename: "全栈学习资料总览.pdf", sizeKB: 880, category: "资料", url: "全栈学习资料总览.md" },
-  ];
-  const insRes = db.prepare(
-    `INSERT INTO resources (filename,sizeKB,category,url,isMemberOnly) VALUES (@filename,@sizeKB,@category,@url,1)`
-  );
-  // resources 表没有唯一键，先判空避免重复插入
-  const resCount = (db.prepare("SELECT COUNT(*) c FROM resources").get() as any).c;
-  if (resCount === 0) res.forEach((r) => insRes.run(r));
+  if (resCount === 0) {
+    const res = [
+      { filename: "AI基础提示词包.md", sizeKB: 42, category: "提示词", url: "AI基础提示词包.md" },
+      { filename: "全栈学习资料总览.pdf", sizeKB: 880, category: "资料", url: "全栈学习资料总览.md" },
+    ];
+    const insRes = db.prepare(
+      `INSERT INTO resources (filename,sizeKB,category,url,isMemberOnly) VALUES (@filename,@sizeKB,@category,@url,1)`
+    );
+    res.forEach((r) => insRes.run(r));
+  }
 
   // sample files（已存在则跳过，避免覆盖克隆者自己的文件）
+  const filesDir = getFilesDir();
+  fs.mkdirSync(filesDir, { recursive: true });
   const writeIfAbsent = (name: string, content: string) => {
-    const p = path.join(FILES_DIR, name);
+    const p = path.join(filesDir, name);
     if (!fs.existsSync(p)) fs.writeFileSync(p, content);
   };
   writeIfAbsent(
@@ -468,16 +506,16 @@ function seed(db: any) {
     "# 全栈学习资料总览\n\n包含：Skills 汇总、AI 工作流、提示词与基础资料。\n"
   );
 
-  // redeem codes
-  const insCode = db.prepare(
-    "INSERT INTO redeem_codes (code, status, plan) VALUES (?, 'unsold', 'lifetime')"
-  );
-  const chars = "ABCDEFGHJKMNPQRSTUVWXYZ23456789";
-  for (let i = 0; i < 20; i++) {
-    let c = "LEARN68-";
-    for (let j = 0; j < 6; j++)
-      c += chars[Math.floor(Math.random() * chars.length)];
-    insCode.run(c);
+  // redeem codes (cryptographically random, >=10 chars)
+  if (codeCount === 0) {
+    const insCode = db.prepare(
+      "INSERT OR IGNORE INTO redeem_codes (code, status, plan) VALUES (?, 'unsold', 'lifetime')"
+    );
+    let inserted = 0;
+    while (inserted < 20) {
+      const info = insCode.run(generateRedeemCode());
+      if (Number(info?.changes ?? 0) > 0) inserted++;
+    }
   }
 }
 

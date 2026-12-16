@@ -2,6 +2,7 @@ import { NextResponse } from "next/server";
 import { cookies } from "next/headers";
 import { getDB } from "@/lib/db";
 import { getUserBySession, COOKIE } from "@/lib/auth";
+import { generateRedeemCode } from "@/lib/redeem-codes";
 
 function admin() {
   const token = cookies().get(COOKIE)?.value;
@@ -24,17 +25,21 @@ export async function GET() {
 
 export async function POST(req: Request) {
   if (!admin()) return NextResponse.json({ error: "无权限" }, { status: 401 });
-  const b = await req.json();
-  const n = Math.min(Number(b.count) || 1, 100);
-  const db = getDB();
-  const chars = "ABCDEFGHJKMNPQRSTUVWXYZ23456789";
-  const ins = db.prepare(
-    "INSERT INTO redeem_codes (code, status, plan) VALUES (?, 'unsold', 'lifetime')"
-  );
-  for (let i = 0; i < n; i++) {
-    let c = "LEARN68-";
-    for (let j = 0; j < 6; j++) c += chars[Math.floor(Math.random() * chars.length)];
-    ins.run(c);
+  let b: any;
+  try {
+    b = await req.json();
+  } catch {
+    return NextResponse.json({ error: "请求格式错误" }, { status: 400 });
   }
-  return NextResponse.json({ ok: true, generated: n });
+  const n = Math.max(1, Math.min(Math.floor(Number(b?.count) || 1), 100));
+  const db = getDB();
+  const ins = db.prepare(
+    "INSERT OR IGNORE INTO redeem_codes (code, status, plan) VALUES (?, 'unsold', 'lifetime')"
+  );
+  let generated = 0;
+  while (generated < n) {
+    const info = ins.run(generateRedeemCode());
+    if (Number(info?.changes ?? 0) > 0) generated++;
+  }
+  return NextResponse.json({ ok: true, generated });
 }

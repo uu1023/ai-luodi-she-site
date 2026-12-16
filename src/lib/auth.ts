@@ -11,10 +11,31 @@ export function hashPassword(pw: string): string {
 }
 
 export function verifyPassword(pw: string, stored: string): boolean {
+  if (typeof pw !== "string" || typeof stored !== "string") return false;
   const [salt, hash] = stored.split(":");
   if (!salt || !hash) return false;
   const h = crypto.scryptSync(pw, salt, 64).toString("hex");
-  return crypto.timingSafeEqual(Buffer.from(h), Buffer.from(hash));
+  const bufA = Buffer.from(h);
+  const bufB = Buffer.from(hash);
+  if (bufA.length !== bufB.length) return false;
+  return crypto.timingSafeEqual(bufA, bufB);
+}
+
+export function getSessionCookieOptions() {
+  return {
+    httpOnly: true,
+    sameSite: "lax" as const,
+    secure: process.env.NODE_ENV === "production",
+    path: "/",
+    maxAge: SESSION_DAYS * 86400,
+  };
+}
+
+export function getClearSessionCookieOptions() {
+  return {
+    ...getSessionCookieOptions(),
+    maxAge: 0,
+  };
 }
 
 export function createSession(userId: number): string {
